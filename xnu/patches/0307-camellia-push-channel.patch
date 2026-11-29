@@ -94,7 +94,7 @@
 +		ml_io_unmap(hdr, 0x1000);
 +		return;
 +	}
-+	nsegs = *(const uint32_t *)(hdr + 8);
++	nsegs = *(const uint32_t *)(hdr + 12);
 +	if (nsegs == 0 || nsegs > 16) {
 +		printf("SWEET PUSH: odd nsegs %u\n", nsegs);
 +		ml_io_unmap(hdr, 0x1000);
