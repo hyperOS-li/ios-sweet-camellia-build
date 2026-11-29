@@ -1,0 +1,149 @@
+--- a/bsd/dev/sweet_touch_mtk.c
++++ b/bsd/dev/sweet_touch_mtk.c
+@@ -3673,6 +3673,127 @@
+ 		}
+ }
+ 
++
++/* ------------------------------------------------------------------ *
++ * 0307: userland push channel.
++ *
++ * The SWEETXNU payload sits at physical SWEET_PUSH_PHYS.  One extra
++ * segment of it starts with "SWEETPUSH": a tiny archive of (path, mode,
++ * bytes) written into the root filesystem once the root is up, so a new
++ * harness/bridge/Mesa dylib only costs a 18 MB boot.img flash instead of
++ * a 16 GB userdata reflash.  Boot-arg sweetpush=1 enables it.
++ * ------------------------------------------------------------------ */
++#define SWEET_PUSH_PHYS         0x51100000ull
++#define SWEET_PUSH_SEG_TABLE    0x2a8u
++#define SWEET_PUSH_MAGIC        0x50554853u   /* "SHUP" little endian tail */
++#define SWEET_PUSH_MAX_ARCHIVE  (48ull << 20)
++
++/* osfmk/arm/machine_routines.h has it, but this file does not include it. */
++extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
++
++static int sweet_push_done;
++
++static int
++sweet_push_is_archive(vm_offset_t va)
++{
++	const char *m = (const char *)va;
++
++	return m[0] == 'S' && m[1] == 'W' && m[2] == 'E' && m[3] == 'E' &&
++	    m[4] == 'T' && m[5] == 'P' && m[6] == 'U' && m[7] == 'S' &&
++	    m[8] == 'H';
++}
++
++static void
++sweet_push_archive(vm_offset_t base, uint64_t size)
++{
++	const uint8_t *p = (const uint8_t *)base;
++	uint32_t count, i;
++	uint64_t off;
++
++	if (size < 16 || size > SWEET_PUSH_MAX_ARCHIVE) {
++		printf("SWEET PUSH: bad archive size %llu\n", size);
++		return;
++	}
++	if (!sweet_push_is_archive(base)) {
++		printf("SWEET PUSH: bad archive magic\n");
++		return;
++	}
++	count = *(const uint32_t *)(p + 12);
++	printf("SWEET PUSH: archive %llu bytes, %u entries\n", size, count);
++	off = 16;
++	for (i = 0; i < count; i++) {
++		const uint8_t *e = p + off;
++		const char *path = (const char *)(e + 0);
++		uint32_t mode = *(const uint32_t *)(e + 128);
++		uint32_t len = *(const uint32_t *)(e + 132);
++		const void *data = e + 136;
++		uint64_t next = off + 136 + (((uint64_t)len + 7) & ~7ull);
++		int err, verr = -1;
++
++		if (next > size) {
++			printf("SWEET PUSH: entry %u overruns archive\n", i);
++			return;
++		}
++		if (path[0] != '/' || path[127] != 0) {
++			printf("SWEET PUSH: entry %u bad path\n", i);
++			return;
++		}
++		err = sweet_write_root_file(path, data, len, (int)(mode & 07777));
++		if (err == 0) {
++			verr = sweet_install_verify(path, data, len);
++		}
++		printf("SWEET PUSH: %s %u bytes w=%d v=%d\n", path, len, err, verr);
++		off = next;
++	}
++}
++
++static void
++sweet_push_run(void)
++{
++	vm_offset_t hdr, seg;
++	uint32_t nsegs, i;
++
++	hdr = ml_io_map((vm_offset_t)SWEET_PUSH_PHYS, 0x1000);
++	if (hdr == 0) {
++		printf("SWEET PUSH: header map failed\n");
++		return;
++	}
++	if (memcmp((const void *)hdr, "SWEETXNU", 8) != 0) {
++		printf("SWEET PUSH: no SWEETXNU header at %llx\n", SWEET_PUSH_PHYS);
++		ml_io_unmap(hdr, 0x1000);
++		return;
++	}
++	nsegs = *(const uint32_t *)(hdr + 8);
++	if (nsegs == 0 || nsegs > 16) {
++		printf("SWEET PUSH: odd nsegs %u\n", nsegs);
++		ml_io_unmap(hdr, 0x1000);
++		return;
++	}
++	for (i = 0; i < nsegs; i++) {
++		const vm_offset_t ent = hdr + SWEET_PUSH_SEG_TABLE + 32u * i;
++		uint64_t fileoff = *(const uint64_t *)(ent + 16);
++		uint64_t filesize = *(const uint64_t *)(ent + 24);
++
++		if (filesize < 16 || filesize > SWEET_PUSH_MAX_ARCHIVE) {
++			continue;
++		}
++		seg = ml_io_map((vm_offset_t)(SWEET_PUSH_PHYS + fileoff),
++		    (vm_size_t)filesize);
++		if (seg == 0) {
++			printf("SWEET PUSH: seg %u map failed (%llu bytes)\n", i, filesize);
++			continue;
++		}
++		if (sweet_push_is_archive(seg)) {
++			printf("SWEET PUSH: segment %u at +%llx\n", i, fileoff);
++			sweet_push_archive(seg, filesize);
++			ml_io_unmap(seg, (vm_size_t)filesize);
++			break;
++		}
++		ml_io_unmap(seg, (vm_size_t)filesize);
++	}
++	ml_io_unmap(hdr, 0x1000);
++}
++
+ static void
+ sweet_mali_power_status(void)
+ {
+@@ -3739,6 +3860,18 @@
+ 		    mali_uapi_rep_steps, sweet_exec_uapi_count, mali_uapi_calls);
+ 	}
+ 
++	/* 0307: push files from the boot payload once the root is up. */
++	if (!sweet_push_done) {
++		int push = 0;
++
++		PE_parse_boot_argn("sweetpush", &push, sizeof(push));
++		if (push == 1 && vfs_rootvnode() != NULLVP) {
++			sweet_push_done = 1;
++			printf("SWEET PUSH: start\n");
++			sweet_push_run();
++		}
++	}
++
+ 	/* 0282: install the userland harness once the root filesystem is up. */
+ 	if (!sweet_install_done) {
+ 		int enable = 0;
