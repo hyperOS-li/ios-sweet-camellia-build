@@ -1,0 +1,86 @@
+--- a/bsd/dev/sweet_touch_mtk.c
++++ b/bsd/dev/sweet_touch_mtk.c
+@@ -32,6 +32,7 @@
+ #include <kern/thread.h>
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
++#include <vm/memory_types.h>
+ #include <pexpert/pexpert.h>
+ #include <sys/namei.h>
+ #include <sys/vnode.h>
+@@ -3688,10 +3689,22 @@
+ #define SWEET_PUSH_MAGIC        0x50554853u   /* "SHUP" little endian tail */
+ #define SWEET_PUSH_MAX_ARCHIVE  (48ull << 20)
+ 
+-/* osfmk/arm/machine_routines.h has it, but this file does not include it. */
++/* The BSD build does not expose these Mach-private declarations. */
++extern vm_offset_t ml_io_map_unmappable(vm_offset_t phys_addr, vm_size_t size,
++    uint32_t flags);
+ extern void ml_io_unmap(vm_offset_t addr, vm_size_t sz);
+ 
+ static int sweet_push_done;
++
++/* Release the complete kernel_map allocation made by io_map(). */
++static void
++sweet_push_unmap(vm_offset_t addr, vm_size_t size)
++{
++	vm_offset_t base = trunc_page(addr);
++	vm_size_t span = round_page(size + (addr - base));
++
++	ml_io_unmap(base, span);
++}
+ 
+ static int
+ sweet_push_is_archive(vm_offset_t va)
+@@ -3753,20 +3766,20 @@
+ 	vm_offset_t hdr, seg;
+ 	uint32_t nsegs, i;
+ 
+-	hdr = ml_io_map((vm_offset_t)SWEET_PUSH_PHYS, 0x1000);
++	hdr = ml_io_map_unmappable((vm_offset_t)SWEET_PUSH_PHYS, 0x1000, VM_WIMG_IO);
+ 	if (hdr == 0) {
+ 		printf("SWEET PUSH: header map failed\n");
+ 		return;
+ 	}
+ 	if (memcmp((const void *)hdr, "SWEETXNU", 8) != 0) {
+ 		printf("SWEET PUSH: no SWEETXNU header at %llx\n", SWEET_PUSH_PHYS);
+-		ml_io_unmap(hdr, 0x1000);
++		sweet_push_unmap(hdr, 0x1000);
+ 		return;
+ 	}
+ 	nsegs = *(const uint32_t *)(hdr + 12);
+ 	if (nsegs == 0 || nsegs > 16) {
+ 		printf("SWEET PUSH: odd nsegs %u\n", nsegs);
+-		ml_io_unmap(hdr, 0x1000);
++		sweet_push_unmap(hdr, 0x1000);
+ 		return;
+ 	}
+ 	for (i = 0; i < nsegs; i++) {
+@@ -3777,8 +3790,8 @@
+ 		if (filesize < 16 || filesize > SWEET_PUSH_MAX_ARCHIVE) {
+ 			continue;
+ 		}
+-		seg = ml_io_map((vm_offset_t)(SWEET_PUSH_PHYS + fileoff),
+-		    (vm_size_t)filesize);
++		seg = ml_io_map_unmappable((vm_offset_t)(SWEET_PUSH_PHYS + fileoff),
++		    (vm_size_t)filesize, VM_WIMG_IO);
+ 		if (seg == 0) {
+ 			printf("SWEET PUSH: seg %u map failed (%llu bytes)\n", i, filesize);
+ 			continue;
+@@ -3786,12 +3799,12 @@
+ 		if (sweet_push_is_archive(seg)) {
+ 			printf("SWEET PUSH: segment %u at +%llx\n", i, fileoff);
+ 			sweet_push_archive(seg, filesize);
+-			ml_io_unmap(seg, (vm_size_t)filesize);
++			sweet_push_unmap(seg, (vm_size_t)filesize);
+ 			break;
+ 		}
+-		ml_io_unmap(seg, (vm_size_t)filesize);
+-	}
+-	ml_io_unmap(hdr, 0x1000);
++		sweet_push_unmap(seg, (vm_size_t)filesize);
++	}
++	sweet_push_unmap(hdr, 0x1000);
+ }
+ 
+ static void
