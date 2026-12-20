@@ -1,0 +1,70 @@
+--- a/bsd/dev/sweet_touch_mtk.c
++++ b/bsd/dev/sweet_touch_mtk.c
+@@ -3807,6 +3807,31 @@
+ 	sweet_push_unmap(hdr, 0x1000);
+ }
+ 
++/*
++ * 0311: same push check as the 10 s status loop, but called from bsd_init
++ * right after rootvnode is installed.  That loop is a fixed 10 s grid started
++ * with the GPU probe thread; the first tick after the root mount lands about
++ * five seconds AFTER backboardd has started, and backboardd maps everything
++ * it links (SweetGLBridge.dylib included) at load time.  Replacing a mapped
++ * file under a running process is not safe, so the push has to run here,
++ * right after mountroot and before launchd spawns the first job.
++ */
++void
++sweet_push_early(void)
++{
++	int push = 0;
++
++	if (sweet_push_done) {
++		return;
++	}
++	PE_parse_boot_argn("sweetpush", &push, sizeof(push));
++	if (push == 1 && vfs_rootvnode() != NULLVP) {
++		sweet_push_done = 1;
++		printf("SWEET PUSH: start (early, mountroot done)\n");
++		sweet_push_run();
++	}
++}
++
+ static void
+ sweet_mali_power_status(void)
+ {
+@@ -3873,17 +3898,8 @@
+ 		    mali_uapi_rep_steps, sweet_exec_uapi_count, mali_uapi_calls);
+ 	}
+ 
+-	/* 0307: push files from the boot payload once the root is up. */
+-	if (!sweet_push_done) {
+-		int push = 0;
+-
+-		PE_parse_boot_argn("sweetpush", &push, sizeof(push));
+-		if (push == 1 && vfs_rootvnode() != NULLVP) {
+-			sweet_push_done = 1;
+-			printf("SWEET PUSH: start\n");
+-			sweet_push_run();
+-		}
+-	}
++	/* 0307/0311: push files from the boot payload once the root is up. */
++	sweet_push_early();
+ 
+ 	/* 0282: install the userland harness once the root filesystem is up. */
+ 	if (!sweet_install_done) {
+--- a/bsd/kern/bsd_init.c
++++ b/bsd/kern/bsd_init.c
+@@ -967,6 +967,13 @@
+ 	lck_rw_unlock_exclusive(&rootvnode_rw_lock);
+ 	init_rootvnode = NULLVP;  /* use rootvnode after this point */
+ 
++	/* 0311: push files from the boot payload before launchd starts any job. */
++	{
++		extern void sweet_push_early(void);
++
++		sweet_push_early();
++	}
++
+ 
+ 	if (!bsd_rooted_ramdisk()) {
+ 		boolean_t require_rootauth = FALSE;
